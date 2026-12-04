@@ -75,6 +75,20 @@ test('edge labels yield to node labels, avoid cards, and stay hidden when the li
   /* 卡片是障碍：标签整个落在卡片矩形里就不显示。 */
   const blocked=labelPlacements([{id:'edge:e',x:100,y:100,title:'关系',priority:'edge',edgeWidth:40,span:400}],400,200,[{x:80,y:70,w:200,h:70}]);
   assert.ok(!blocked.has('edge:e'),'压在卡片上的边标签不该显示');
+  /* 卡片态：两张卡片之间的空档仍放得下标注——首选落点被卡片占住时沿连线滑动，而不是整条消失。 */
+  const gapCards=[{x:0,y:60,w:180,h:80},{x:260,y:60,w:180,h:80}];
+  const gap=labelPlacements([{id:'edge:e',x:220,y:100,title:'关系',priority:'edge',edgeWidth:40,span:240,edgeAnchor:{x:220,y:100},edgeAxis:{dx:1,dy:0}}],460,220,gapCards);
+  assert.ok(gap.has('edge:e'),'卡片之间应当放得下边标签');
+  for(const card of gapCards)assert.ok(!overlaps(boxOf(gap.get('edge:e'),44),card),'卡片态里的边标签不该压在卡片上');
+  /* 连线容不下这行字时，滑动也救不回来：仍然如实不显示。 */
+  const shortLine=labelPlacements([{id:'edge:e',x:220,y:100,title:'很长的一行关系表达',priority:'edge',edgeWidth:120,span:90,edgeAnchor:{x:220,y:100},edgeAxis:{dx:1,dy:0}}],460,220,gapCards);
+  assert.ok(!shortLine.has('edge:e'),'连线太短时不该硬放边标签');
+  /* 首选落点被卡片挡住、备选落点在空档里：沿线滑过去，且滑动后的位置仍不压卡片。 */
+  const slideCards=[{x:80,y:70,w:200,h:70}];
+  const slid=labelPlacements([{id:'edge:e',x:100,y:100,title:'关系',priority:'edge',edgeWidth:40,span:400,
+    edgeAnchor:{x:100,y:100},edgeAxis:{dx:1,dy:0},edgePoints:[{x:100,y:100},{x:340,y:170}]}],400,200,slideCards);
+  assert.ok(slid.has('edge:e'),'首选落点被卡片挡住时应沿线换到备选落点');
+  if(slid.has('edge:e'))for(const card of slideCards)assert.ok(!overlaps(boxOf(slid.get('edge:e'),44),card),'滑动后的边标签仍不该压在卡片上');
   /* 屏幕上的连线容不下这行字：如实不显示，而不是把字堆在线上。 */
   const narrow=labelPlacements([{id:'edge:e',x:100,y:100,title:'很长的一行关系表达',priority:'edge',edgeWidth:120,span:90}],400,200);
   assert.ok(!narrow.has('edge:e'),'连线太短时不该硬放边标签');

@@ -122,7 +122,16 @@ export function normalizePlanRequest(raw) {
   const background = Array.isArray(raw.background) ? raw.background.map(normalizeBackgroundEntry) : [];
   const horizon = raw.horizon === undefined ? 8 : requireInteger(raw.horizon, code, 'horizon 必须是 0 到 32 的整数', { min: 0, max: 32 });
   const maxCandidates = raw.maxCandidates === undefined ? 100000 : requireInteger(raw.maxCandidates, code, 'maxCandidates 必须是正整数', { min: 1, max: 1000000 });
+  const extensions = raw.extensions;
+  if (extensions !== undefined) {
+    const supported = ['declared-cost/1', 'preferred-action/1', 'learning-schedule/1'];
+    assert(Array.isArray(extensions) && extensions.every(id => supported.includes(id))
+      && new Set(extensions).size === extensions.length, code, '规划扩展无效或重复');
+  }
   const strategy = isPlainObject(raw.strategy) ? { ...raw.strategy } : {};
+  if (extensions?.includes('preferred-action/1') && strategy.preferredAction !== undefined) {
+    requireString(strategy.preferredAction, code, 'preferredAction 必须为行动引用');
+  }
   if (strategy.costs !== undefined) {
     assert(isPlainObject(strategy.costs), code, 'strategy.costs 必须是对象');
     for (const [actionId, cost] of Object.entries(strategy.costs)) {
@@ -150,6 +159,7 @@ export function normalizePlanRequest(raw) {
     };
   })();
   return {
+    extensions,
     goals: uniqueGoals,
     background,
     horizon,
@@ -245,9 +255,39 @@ export function normalizeNetworkView(raw) {
   const camera = isPlainObject(payload.camera) && Number.isFinite(Number(payload.camera.scale))
     ? { x: Number(payload.camera.x) || 0, y: Number(payload.camera.y) || 0, scale: Number(payload.camera.scale) }
     : null;
+  /*
+   * 尺度视图状态（2026-10-17 加）：只有真的用了尺度视图才写入。
+   *
+   * 不校验 id 是否存在于当前尺度计划——契约层不依赖数据层；页面载入时会用
+   * `existingScaleIds` 过滤并提示。这里只做枚举/长度/类型边界，防止坏快照把页面打崩。
+   */
+  const scaleLevels = ['molecule', 'node', 'unit', 'topic'];
+  let scale = null;
+  if (isPlainObject(payload.scale)) {
+    const levels = Array.isArray(payload.scale.levels) ? payload.scale.levels.filter((id) => scaleLevels.includes(id)).slice(0, 4) : [];
+    const added = Array.isArray(payload.scale.added) ? payload.scale.added.filter((id) => typeof id === 'string' && id.length > 0).slice(0, 500) : [];
+    const split = Array.isArray(payload.scale.split) ? payload.scale.split.filter((id) => typeof id === 'string' && id.length > 0).slice(0, 500) : [];
+    const scalePositions = {};
+    for (const [id, point] of Object.entries(isPlainObject(payload.scale.positions) ? payload.scale.positions : {}).slice(0, 500)) {
+      if (!isPlainObject(point)) continue;
+      const x = Number(point.x); const y = Number(point.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      scalePositions[id] = { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100 };
+    }
+    if (levels.length > 0) {
+      scale = {
+        levels: [...new Set(levels)],
+        added: [...new Set(added)],
+        split: [...new Set(split)],
+        autoMerge: payload.scale.autoMerge !== false,
+        ...(Object.keys(scalePositions).length ? { positions: scalePositions } : {}),
+        version: typeof payload.scale.version === 'string' ? payload.scale.version.slice(0, 120) : null,
+      };
+    }
+  }
   return {
     name,
-    payload: { added: [...new Set(added)], families: [...new Set(families)], positions, camera, ...normalizeNetworkExtras(payload) },
+    payload: { added: [...new Set(added)], families: [...new Set(families)], positions, camera, ...(scale ? { scale } : {}), ...normalizeNetworkExtras(payload) },
     baseRevision: raw.baseRevision === undefined || raw.baseRevision === null ? null : requireInteger(raw.baseRevision, code, 'baseRevision 必须是非负整数', { min: 0 }),
   };
 }

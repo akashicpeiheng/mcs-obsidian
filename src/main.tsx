@@ -3,6 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { execFile } from 'node:child_process';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
+import { registerContentLibrary } from './ContentLibraryView';
 import { App as Workbench } from './App';
 import { createView, importBundle, verifyContentIdentity, validateView, stable } from './core.mjs';
 import bundled from './generated/content.json';
@@ -79,6 +80,38 @@ class NetworkView extends FileView {
           await reveal(note);return path;
         },
         chooseNote:()=>new Promise(done=>new FilePicker(this.plugin,this.app.vault.getMarkdownFiles(),file=>done(file?.path??null)).open()),
+        /*
+         * 读书笔记的元数据。版本取正文内容哈希：只改元数据不算新版本，改正文才算——
+         * 引用这条笔记的关系因此只在内容真的变化时过期，而不是每次保存都失效。
+         */
+        noteInfo:async path=>{
+          const file=this.app.vault.getAbstractFileByPath(normalizePath(path));
+          if(!(file instanceof TFile)||file.extension!=='md')throw new Error(`不是库内的 Markdown 笔记：${path}`);
+          const text=await this.app.vault.read(file);
+          const cache=this.app.metadataCache.getFileCache(file);
+          const metaTitle=cache?.frontmatter?.title;
+          const declared=cache?.frontmatter?.['mcs-node-id'];
+          return {
+            path:file.path,
+            title:typeof metaTitle==='string'&&metaTitle.trim()?metaTitle.trim():file.basename,
+            text,
+            version:`note:${createHash('sha256').update(text).digest('hex').slice(0,16)}`,
+            declaredNodeId:typeof declared==='string'?declared:null,
+          };
+        },
+        /*
+         * 列「我的笔记」候选：只读元数据（文件名、frontmatter.title、mcs-node-id），不读正文。
+         * 插件自己的 MCS-workspace 不列入——那里的笔记是内容节点配套材料，不是学习者的独立笔记。
+         */
+        listNotes:async()=>this.app.vault.getMarkdownFiles()
+          .filter(file=>!file.path.startsWith(`${BASE}/`)&&!file.path.split('/').some(part=>part.startsWith('.')))
+          .map(file=>{
+            const frontmatter=this.app.metadataCache.getFileCache(file)?.frontmatter;
+            const title=typeof frontmatter?.title==='string'&&frontmatter.title.trim()?frontmatter.title.trim():file.basename;
+            const declared=frontmatter?.['mcs-node-id'];
+            return {path:file.path,title,declaredNodeId:typeof declared==='string'?declared:null};
+          })
+          .sort((a,b)=>a.title.localeCompare(b.title,'zh-CN')||a.path.localeCompare(b.path)),
         confirm:(id,yes)=>this.plugin.confirmKnowledge(content,id,yes),
         check:(relation,signal,view)=>this.plugin.check(relation,signal,view,content),
         checkExamples:signal=>this.plugin.checkExamples(signal),
@@ -118,6 +151,7 @@ export default class McsPlugin extends Plugin {
     });return this.stateSave;
   }
   async onload(){
+    registerContentLibrary(this);
     const stored=await this.loadData();
     if(stored){for(const key of ['python','node','leanBin','leanProject'] as const)if(typeof stored[key]==='string')this.settings[key]=stored[key];if(Array.isArray(stored.known)&&stored.known.every((n:unknown)=>n&&typeof n==='object'&&'id'in n&&'version'in n&&typeof n.id==='string'&&typeof n.version==='string'))this.settings.known=stored.known;}
     this.registerView(TYPE,leaf=>new NetworkView(leaf,this));
@@ -150,7 +184,9 @@ export default class McsPlugin extends Plugin {
     const raw=JSON.parse(await this.app.vault.read(file)),content=await this.content(raw.contentVersion),view=validateView(raw,content) as ViewDocument;
     const bound=Object.entries(view.bindings).find(([,path])=>path===note.path)?.[0];
     const declared=this.app.metadataCache.getFileCache(note)?.frontmatter?.['mcs-node-id'];
-    let id=bound??(typeof declared==='string'&&content.nodes.some(n=>n.id===declared)?declared:undefined);
+    /* 这条笔记已经被学习者作为本地笔记节点加入时，直接用那个节点，不再要求挑一个公共对象。 */
+    const local=(view.localNodes??[]).find(node=>node.notePath===note.path)?.id;
+    let id=bound??(typeof declared==='string'&&content.nodes.some(n=>n.id===declared)?declared:undefined)??local;
     if(!id){const node=await new Promise<MathNode|null>(done=>new NodePicker(this,content.nodes,done).open());if(!node)return;id=node.id;}
     this.pendingExpands.set(file.path,{node:id,binding:note.path});
     await this.app.workspace.revealLeaf(leaf);
@@ -185,13 +221,17 @@ export default class McsPlugin extends Plugin {
       await this.app.vault.process(file,text=>{
         const view=JSON.parse(text);before=view.revision;
         for(const [id,binding]of Object.entries(view.bindings??{}))if(binding===old){view.bindings[id]=path;changed=true;}
+        /* 学习者把自己的笔记作为节点时，路径记录在 localNodes 里；改名同样要跟上。 */
+        if(Array.isArray(view.localNodes))for(const node of view.localNodes)if(node.notePath===old){node.notePath=path;changed=true;}
         return changed?JSON.stringify({...view,revision:view.revision+1},null,2)+'\n':text;
       });
       if(changed)for(const notify of this.bindingListeners)notify(file.path,old,path,before,before+1);
     }
   }
   async check(relation:Relation,signal:AbortSignal,view:ViewDocument,content:Content):Promise<CheckReport>{
-    return this.runChecker('worker.cjs',signal,15000,dir=>[JSON.stringify({relation,context:{formalSources:view.formalSources,relations:view.relations,versions:Object.fromEntries(content.nodes.map(n=>[n.id,n.version]))},kernel:resolve(dir,'kernel.py'),python:this.settings.python})]);
+    /* 版本表必须含学习者自己的笔记节点：检查器据此判断节点的确切版本是否还成立。 */
+    const versions=Object.fromEntries([...content.nodes,...(view.localNodes??[])].map(n=>[n.id,n.version]));
+    return this.runChecker('worker.cjs',signal,15000,dir=>[JSON.stringify({relation,context:{formalSources:view.formalSources,relations:view.relations,versions},kernel:resolve(dir,'kernel.py'),python:this.settings.python})]);
   }
   async checkExamples(signal:AbortSignal):Promise<CheckReport>{
     if(!this.settings.leanBin||!this.settings.leanProject)throw new Error('请先在插件设置填写 Lean 4.34.1 的 bin 目录和固定 mathlib 项目目录');

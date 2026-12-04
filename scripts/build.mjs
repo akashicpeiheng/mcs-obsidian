@@ -2,8 +2,19 @@ import { build } from 'esbuild';
 import { mkdir, copyFile, writeFile,readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { writeContent } from './content.mjs';
+import {readContentSources} from '../upstream/mcs-web/core/content-library.mjs';
+import {compileContentLibrary} from '../upstream/mcs-web/shared/content-documents.mjs';
 const root=fileURLToPath(new URL('../',import.meta.url));
-await writeContent();
+const objectSources=readContentSources();compileContentLibrary(objectSources);
+await writeFile(new URL('../src/generated/object-documents.json',import.meta.url),JSON.stringify(objectSources,null,2)+'\n');
+/*
+ * 内容包默认**不重算**：`src/generated/content.json` 的哈希就是视图文件里写的
+ * `contentVersion`，重算会让库里已保存的 `.mcsview` 打不开（报内容版本不匹配）。
+ * 内容源（mcs-web 的案例与站点源码）随时可能改动，所以同步内容必须是显式动作：
+ * 跑 `npm run sync:content`，或 `node scripts/build.mjs --content`。
+ */
+if(process.argv.includes('--content'))await writeContent();
+else console.log('内容包跳过重算（要同步内容请跑 npm run sync:content）');
 await mkdir(new URL('../dist/',import.meta.url),{recursive:true});
 const opts={bundle:true,platform:'node',target:'es2022',format:'cjs',logLevel:'warning',absWorkingDir:root,external:['obsidian','electron'],define:{'import.meta.url':'__filename'}};
 opts.define['process.env.NODE_ENV']='"production"';

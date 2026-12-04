@@ -77,6 +77,147 @@ try{
   await ui.getByLabel('关系标签').check();
   await page.waitForFunction(()=>getComputedStyle(document.querySelector('.mcs-formal-edge .mcs-edge-label')).display!=='none');
   await page.screenshot({path:'runtime/edge-labels.png'});
+  /*
+   * 卡片态（放大到节点展开成矩形）里的线上标注：标注不因卡片出现而整层收起，
+   * 只让开卡片本身——放大后仍然可见，且不压在任何卡片矩形上。
+   * 断言只看可观察量：外观档（data-lod）、可见性、与卡片的几何关系、文字不变。
+   */
+  const zoomGraph=scale=>page.evaluate(async target=>{
+    const el=document.querySelector('.mcs-graph'),box=el.getBoundingClientRect();
+    for(let i=0;i<24;i++){
+      const current=new DOMMatrix(el.querySelector(':scope > g').style.transform).a;
+      if(Math.abs(current-target)<.02)break;
+      const delta=Math.max(-150,Math.min(150,-Math.log(target/current)/.002));
+      el.dispatchEvent(new WheelEvent('wheel',{deltaY:delta,clientX:box.x+box.width/2,clientY:box.y+box.height/2,bubbles:true,cancelable:true}));
+      await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+    }
+    await new Promise(done=>setTimeout(done,260));
+    /* 相机过渡结束后再抖一下滚轮：强制按最终相机重绘一帧，量的才是当前几何。 */
+    el.dispatchEvent(new WheelEvent('wheel',{deltaY:0,clientX:box.x+box.width/2,clientY:box.y+box.height/2,bubbles:true,cancelable:true}));
+    await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+    await new Promise(done=>setTimeout(done,120));
+  },scale);
+  const edgeLabelBoxes=()=>page.evaluate(()=>[...document.querySelectorAll('.mcs-formal-edge')].map(edge=>{
+    const label=edge.querySelector('.mcs-edge-label'),area=document.querySelector('.mcs-canvas-area').getBoundingClientRect();
+    if(!label||getComputedStyle(label).display==='none')return null;
+    const box=label.getBoundingClientRect(),cx=box.left+box.width/2,cy=box.top+box.height/2;
+    /* 到自身连线的最近距离：标注贴在线上，缩放时一起走，就是靠这个量出来的。 */
+    let toLine=Infinity;
+    for(const segment of edge.querySelectorAll('path')){
+      const total=segment.getTotalLength(),start=segment.getPointAtLength(0),end=segment.getPointAtLength(total),matrix=segment.getScreenCTM();
+      for(let t=0;t<=1.0001;t+=1/32){
+        const point=new DOMPoint(start.x+(end.x-start.x)*t,start.y+(end.y-start.y)*t).matrixTransform(matrix);
+        toLine=Math.min(toLine,Math.hypot(point.x-cx,point.y-cy));
+      }
+    }
+    return {id:edge.getAttribute('aria-labelledby'),left:box.left,top:box.top,right:box.right,bottom:box.bottom,width:box.width,height:box.height,text:label.textContent,toLine,
+      insideArea:cx>area.left&&cx<area.right&&cy>area.top&&cy<area.bottom};
+  }).filter(Boolean));
+  /* 放大后连线中段会移出画布，那一条按设计不再标注；这里只比较两次缩放都显示的那一条，然后连同它的贴线距离一起断言。 */
+  /* 远处的连线中段落在画布外时不该出现标注——否则它会被钳在边缘、离自己的线很远。 */
+  const strays=boxes=>boxes.filter(one=>!one.insideArea||one.toLine>100);
+  await zoomGraph(0.9);
+  await page.waitForFunction(()=>document.querySelector('.mcs-graph')?.dataset.lod==='dots');
+  const dotsLabels=await edgeLabelBoxes();
+  assert.ok(dotsLabels.length>0,'圆点态的线上标注不该消失');
+  await zoomGraph(1.6);
+  await page.waitForFunction(()=>document.querySelector('.mcs-graph')?.dataset.lod==='cards');
+  const cardsLabels=await edgeLabelBoxes();
+  assert.ok(cardsLabels.length>0,'卡片态仍应显示线上标注');
+  const pair=dotsLabels.find(one=>cardsLabels.some(other=>other.id===one.id));
+  assert.ok(pair,'同一个视图里两次缩放都该看得见这条关系的标注');
+  const cardsLabel=cardsLabels.find(other=>other.id===pair.id);
+  assert.equal(cardsLabel.text,'P ∧ P→Q ⟹ Q');
+  assert.ok(Math.hypot(cardsLabel.left-pair.left,cardsLabel.top-pair.top)>20,'放大后标注应当跟着连线换位置，而不是钉在屏幕上');
+  /*
+   * 标注沿法向挪开约 10 像素画在连线旁，首选落点被卡片挡住时还会沿同一根连线换到空档；
+   * 所以允许的量是「标注自身尺寸 + 让位距离」，而不是一个像素级的小数——超了才说明它离开了自己的线。
+   */
+  assert.ok(cardsLabel.toLine<cardsLabel.width+20,`卡片态里的标注要贴在自己的连线上（实测 ${Math.round(cardsLabel.toLine)}px，标注宽 ${Math.round(cardsLabel.width)}px；位置 ${Math.round(cardsLabel.left)},${Math.round(cardsLabel.top)}）`);
+  /* 相机过渡期间 DOM 里可能还是上一帧的位置：按最终相机重绘一帧再量。 */
+  await page.evaluate(()=>document.querySelector('.mcs-app')?.mcsGraph?.paint?.());
+  await page.waitForTimeout(60);
+  /*
+   * 标注不压在卡片上：允许几像素的贴边（字紧挨卡片边框），但不允许落在卡片里。
+   * 卡片矩形取实测值，与「标注在本机渲染出来的位置」比较。
+   */
+  const labelInsideCard=await page.evaluate(()=>{
+    const label=document.querySelector('.mcs-formal-edge .mcs-edge-label').getBoundingClientRect();
+    return [...document.querySelectorAll('.mcs-card .mcs-node-card')]
+      .filter(card=>card.closest('.mcs-focus-layer')===null)
+      .map(card=>({node:card.closest('.mcs-card')?.dataset.nodeId,rect:card.getBoundingClientRect()}))
+      .filter(one=>{
+        const cx=Math.max(label.left,one.rect.left),cy=Math.max(label.top,one.rect.top);
+        const inside=Math.min(label.right,one.rect.right)-cx,deep=Math.min(label.bottom,one.rect.bottom)-cy;
+        return inside>4&&deep>4;
+      })
+      .map(one=>`${one.node}:[${Math.round(one.rect.left)},${Math.round(one.rect.top)},${Math.round(one.rect.right)},${Math.round(one.rect.bottom)}]`);
+  });
+  assert.equal(labelInsideCard.length,0,`卡片态里的线上标注不该落进卡片：标注 [${Math.round(cardsLabel.left)},${Math.round(cardsLabel.top)},${Math.round(cardsLabel.right)},${Math.round(cardsLabel.bottom)}] 与 ${labelInsideCard.join(' ')}`);
+  assert.equal(strays(cardsLabels).length,0,`卡片态里不该出现漂在画布外或离连线很远的标注：${JSON.stringify(strays(cardsLabels))}`);
+  await page.screenshot({path:'runtime/edge-labels-cards.png'});
+  /*
+   * 学习者自己的笔记作为节点（0.3.2）：加入后进入网络、参与关系，正文改动后同步会让关系如实过期。
+   * 断言只看可观察量：视图文件里的 localNodes/relations、卡片与面板文字。
+   */
+  const localNotePath='我的笔记/局部笔记.md';
+  await page.evaluate(async path=>{
+    if(!app.vault.getAbstractFileByPath('我的笔记'))await app.vault.createFolder('我的笔记').catch(()=>{});
+    const text='# 局部笔记\n\n这是学习者自己写的一小段，用来验证笔记节点。\n';
+    const file=app.vault.getAbstractFileByPath(path);
+    if(file)await app.vault.modify(file,text);else await app.vault.create(path,text);
+  },localNotePath);
+  await ui.getByRole('button',{name:'加入节点',exact:true}).click();
+  await ui.getByRole('button',{name:'把我的笔记加入网络'}).click();
+  await page.locator('.prompt-input').fill('局部笔记');
+  await page.locator('.prompt-input').press('Enter');
+  await page.waitForFunction(()=>document.querySelector('.mcs-card[data-node-id^="note:"]'));
+  const localId=await page.evaluate(()=>document.querySelector('.mcs-card[data-node-id^="note:"]')?.getAttribute('data-node-id'));
+  assert.match(localId,/^note:/);
+  await page.waitForFunction(()=>document.querySelector('.mcs-save-state')?.textContent==='已保存');
+  const localSaved=(await saved()).localNodes?.find(node=>node.id===localId);
+  assert.ok(localSaved,'本地笔记节点应写进视图');
+  assert.equal(localSaved.notePath,localNotePath);
+  assert.equal(localSaved.title,'局部笔记');
+  assert.match(localSaved.version,/^note:[a-f0-9]{16}$/);
+  assert.match(localSaved.summary,/学习者自己写的一小段/);
+  /*
+   * 加入节点栏分两类：我的笔记在前（主要），网站节点在后（次要）。
+   * 断言可观察量：两个分组标题、DOM 顺序、第二类仍有教材节点、列表里能移出再加入。
+   */
+  await page.waitForFunction(()=>[...document.querySelectorAll('.mcs-local-notes .mcs-pick-title')].some(button=>button.textContent==='局部笔记'));
+  assert.equal(await ui.locator('.mcs-local-notes .mcs-list-heading strong').textContent(),'我的笔记');
+  assert.equal(await ui.locator('.mcs-public-notes .mcs-list-heading strong').textContent(),'网站节点（与网站相同）');
+  assert.ok(await ui.locator('.mcs-public-notes .mcs-pick').count()>0,'网站节点应仍列在第二类');
+  const sections=await page.evaluate(()=>[...document.querySelectorAll('.mcs-sidebar-body > .mcs-local-notes, .mcs-sidebar-body > .mcs-public-notes')].map(el=>el.className));
+  assert.deepEqual(sections,['mcs-local-notes','mcs-public-notes'],'我的笔记应排在网站节点之前');
+  await ui.getByRole('button',{name:'移出 局部笔记'}).click();
+  await page.waitForFunction(()=>!document.querySelector('.mcs-card[data-node-id^="note:"]'));
+  await ui.getByRole('button',{name:'加入 局部笔记'}).click();
+  await page.waitForFunction(()=>document.querySelector('.mcs-card[data-node-id^="note:"]'));
+  await page.waitForFunction(()=>document.querySelector('.mcs-save-state')?.textContent==='已保存');
+  await ui.getByRole('button',{name:'关系工作室',exact:true}).click();
+  await ui.getByRole('button',{name:'＋ 创建关系'}).click();
+  const noteDialog=ui.getByRole('dialog',{name:'关系编辑器'});
+  await noteDialog.getByLabel(/联合输入/).selectOption([localId]);
+  await noteDialog.getByLabel('输出',{exact:true}).selectOption('jiang:matrix-operations');
+  await noteDialog.getByLabel('为什么成立，有哪些条件与边界？').fill('本地笔记与矩阵运算的关联（验收用）。');
+  await noteDialog.getByRole('button',{name:'保存关系草稿'}).click();
+  await page.waitForFunction(()=>document.querySelector('.mcs-save-state')?.textContent==='已保存');
+  const linked=(await saved()).relations.find(relation=>relation.inputs.includes(localId)&&relation.output==='jiang:matrix-operations'&&relation.explanation.includes('验收用'));
+  assert.ok(linked,'关系应能引用本地笔记节点');
+  assert.equal(linked.nodeVersions[localId],localSaved.version);
+  /* 改动笔记正文后同步：版本变化，引用它的关系如实显示「证据已过期」。 */
+  await page.evaluate(async path=>{const file=app.vault.getAbstractFileByPath(path);await app.vault.modify(file,'# 局部笔记\n\n内容改过：同步之后关系应当过期。\n');},localNotePath);
+  await ui.getByRole('button',{name:'加入节点',exact:true}).click();
+  await ui.locator('.mcs-local-notes .mcs-pick-title').first().click();
+  await page.waitForSelector('.mcs-detail');
+  await ui.getByRole('button',{name:'同步笔记'}).click();
+  await page.waitForFunction(()=>document.querySelector('.mcs-save-state')?.textContent==='已保存');
+  await ui.getByRole('button',{name:'关系工作室',exact:true}).click();
+  await ui.getByText('证据已过期',{exact:true}).waitFor();
+  assert.notEqual((await saved()).localNodes.find(node=>node.id===localId).version,localSaved.version,'同步后本地笔记版本应更新');
+  await page.screenshot({path:'runtime/local-note-node.png'});
   await ui.getByRole('button',{name:'学习沙盘',exact:true}).click();
   await ui.getByRole('button',{name:'生成候选路线'}).click();
   await ui.getByLabel('沙盘：使用独立的假设背景').check();

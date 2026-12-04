@@ -1,14 +1,15 @@
 import {forwardRef,useEffect,useImperativeHandle,useLayoutEffect,useRef,useId,useState} from 'react';
-import {MotionEngine,adaptiveCards,labelPlacements,edgeLabelsVisible,EDGE_LABEL_MIN_SCALE,type Positions} from './motion';
+import {MotionEngine,adaptiveCards,labelPlacements,edgeLabelsVisible,EDGE_LABEL_MIN_SCALE,type Positions,type LabelItem} from './motion';
 import {links} from './graph';
 import {ActionRenderer} from './ActionRenderer';
 import {readPalette,paletteKey,type CanvasPalette} from './palette';
 import {relationState,EDGE_LABEL_MAX} from './core.mjs';
+import {viewNodes} from './notes';
 import type {Content,ViewDocument,CheckReport,Relation} from './types';
 
 type Camera=ViewDocument['camera'];
 export interface GraphSnapshot {positions:Positions;camera:Camera}
-export interface GraphApi {snapshot:()=>GraphSnapshot;stop:()=>GraphSnapshot;fit:()=>void;focus:(id:string)=>void;seed:(next:ViewDocument)=>ViewDocument}
+export interface GraphApi {snapshot:()=>GraphSnapshot;stop:()=>GraphSnapshot;fit:()=>void;focus:(id:string)=>void;seed:(next:ViewDocument)=>ViewDocument;/** 立刻按当前相机重绘一帧（验收脚本量几何前用它，避免读到上一帧的标签位置）。 */paint:()=>void}
 export interface GraphCommand {epoch:number;kind:'grow'|'arrange'|'restore'}
 export interface LearningDisplay {visible:string[];uses:string[];added:string[];missing:string[];actionId:string|null;step:number;playing:boolean;speed:number}
 interface Props {
@@ -59,6 +60,15 @@ export const GraphCanvas=forwardRef<GraphApi,Props>(function GraphCanvas(props,r
   const topology=useRef(''),lastCommand=useRef(-1),geometryDirty=useRef(true);
   /* 关系线上简短表达的锚点：屏幕坐标，每帧随相机与缩放重算。 */
   const edgeLabels=useRef(new Map<string,EdgeLabelPaint>());
+  /*
+   * 每帧把**所有**关系边的标签重画一遍，包括这一帧没有被收进 `edgeLabels` 的那些。
+   * 只画「这一帧想显示的」会留下陈旧显示：`display` 由这里逐帧决定，React 不管它，
+   * 于是上一帧放好的标注会停在旧位置上——连线中段移出画布后，屏幕上就留下一个
+   * 离自己的线很远、贴在边缘的字。
+   */
+  function paintEdgeLabels(){
+    for(const id of edgeEls.current.keys())paintEdgeLabel(id);
+  }
   function paintEdgeLabel(id:string){
     const els=edgeEls.current.get(id),info=edgeLabels.current.get(id);
     if(!els)return;
@@ -74,7 +84,7 @@ export const GraphCanvas=forwardRef<GraphApi,Props>(function GraphCanvas(props,r
   if(props.view.showActions)for(const a of props.content.actions){if(routeActions&&!routeActions.has(a.id))continue;for(const output of a.outputs)if(visible.has(output.node)&&a.inputs.length&&a.inputs.every(i=>visible.has(i.node)))edges.push({id:`a:${a.id}:${output.node}`,inputs:a.inputs.map(i=>i.node),output:output.node,title:`${a.title}：全部前提共同输入；${a.witness.status}`,short:'',formal:null,state:a.id});}
   if(props.view.showRelations)for(const r of props.view.relations)if(visible.has(r.output)&&r.inputs.every(id=>visible.has(id)))edges.push({id:`r:${r.id}`,inputs:r.inputs,output:r.output,title:r.explanation,short:r.short??'',formal:r,state:relationState(r,props.content,props.reports,props.view)});
   const edgeData=useRef(edges);edgeData.current=edges;
-  const names=useRef(new Map(props.content.nodes.map(n=>[n.id,n])));names.current=new Map(props.content.nodes.map(n=>[n.id,n]));
+  const names=useRef(new Map(viewNodes(props.content,props.view).map(n=>[n.id,n])));names.current=new Map(viewNodes(props.content,props.view).map(n=>[n.id,n]));
 
   function notifyRunning(value:boolean){if(running.current!==value){running.current=value;latest.current.onRunning(value);}svg.current?.setAttribute('data-motion',value?'running':'idle');}
   function snapshot():GraphSnapshot{return {positions:engine.current!.positions(),camera:{...camera.current}};}
@@ -103,6 +113,8 @@ export const GraphCanvas=forwardRef<GraphApi,Props>(function GraphCanvas(props,r
   function paint(){
     const el=svg.current,g=group.current;if(!el||!g)return;
     const c=camera.current,ps=engine.current!.positions(),p=latest.current,learn=p.learning;
+    /* 画布在视口里的矩形：标签在屏幕坐标里排版，写进 DOM 前要减掉这个原点。 */
+    const measuredRect=el.getBoundingClientRect();
     cards.current=adaptiveCards(cards.current,c.scale);if(cards.current!==expandedRef.current){expandedRef.current=cards.current;setExpanded(cards.current);}attr(el,'data-lod',cards.current?'cards':'dots');
     const measured=el as SVGSVGElement&{mcsPaintCount?:number;mcsLastPaint?:number};measured.mcsPaintCount=(measured.mcsPaintCount??0)+1;measured.mcsLastPaint=performance.now();
     const duration=learn?1050/learn.speed:1050;
@@ -111,7 +123,7 @@ export const GraphCanvas=forwardRef<GraphApi,Props>(function GraphCanvas(props,r
     transform(g,c.x,c.y,c.scale);
     const h=hover.current,related=new Set<string>();
     if(h){related.add(h);for(const edge of edgeData.current)if(edge.inputs.includes(h)||edge.output===h)for(const id of [...edge.inputs,edge.output])related.add(id);}
-    const shown=new Set(learn?.visible??p.view.added),used=new Set(learn?.uses??[]),fresh=new Set(learn?.added??[]),missing=new Set(learn?.missing??[]),labels:{id:string;x:number;y:number;title:string;priority:'high'|'normal'|'edge';edgeWidth?:number;span?:number}[]=[];
+    const shown=new Set(learn?.visible??p.view.added),used=new Set(learn?.uses??[]),fresh=new Set(learn?.added??[]),missing=new Set(learn?.missing??[]),labels:LabelItem[]=[];
     for(const [id,node]of nodes.current){const pos=ps[id];if(!pos)continue;const x=c.x+(pos.x+86)*c.scale,y=c.y+(pos.y+29)*c.scale,focused=id===p.selected||id===h;
       const inView=x>-190&&x<size.current.width+190&&y>-70&&y<size.current.height+70;
       style(node,'display',shown.has(id)&&inView&&!(learn&&fresh.has(id)&&stage<2)?'':'none');
@@ -126,33 +138,78 @@ export const GraphCanvas=forwardRef<GraphApi,Props>(function GraphCanvas(props,r
     /*
      * 关系线上的简短表达与节点标签共用一次占位：节点标签先放，边标签随后补空位，
      * 放不下也不丢弃（`labelPlacements` 里说明）。全部按屏幕坐标算，所以缩放时标签不跟着变小。
+     *
+     * 卡片态（放大到节点展开成矩形）里标注**仍然显示**：卡片矩形当障碍收进同一次占位，
+     * 首选落点被卡片占住时，标注沿连线滑到还看得见的空档，而不是整条消失。
+     *
+     * `labelPlacements` 的允许范围用**画布在视口里的矩形**（bounds）：它的坐标与相机、
+     * 节点都无关，就是视口坐标；写进 DOM 时再减掉画布原点。
      */
     const showEdgeLabels=props.view.showEdgeLabels!==false;
-    const edgeLabelWanted=new Map<string,{x:number;y:number;text:string;need:number;span:number}>();
+    const edgeLabelWanted=new Map<string,{x:number;y:number;width:number;need:number;span:number;text:string;axis:{dx:number;dy:number}}>();
     edgeLabels.current.clear();
     /* 放好的标签要避开卡片：卡片矩形按屏幕坐标收进来当障碍。 */
     const nodeLabelObstacles:{x:number;y:number;w:number;h:number}[]=[];
-    for(const [id,node]of nodes.current)if(node.style.display!=='none'){const pos=ps[id];if(!pos)continue;const factor=cards.current||id===p.selected||id===h?Math.max(1,1/c.scale):1;nodeLabelObstacles.push({x:c.x+(pos.x+86)*c.scale-86*factor,y:c.y+(pos.y+29)*c.scale-(29+(titleLines(names.current.get(id)?.title??'').length-1)*7)*factor,w:172*factor,h:(58+(titleLines(names.current.get(id)?.title??'').length-1)*14)*factor});}
-    if(showEdgeLabels&&props.view.showRelations&&!cards.current&&edgeLabelsVisible(c.scale))for(const edge of edgeData.current)if(edge.formal&&edge.short){
+    for(const [id,node]of nodes.current)if(node.style.display!=='none'){const pos=ps[id];if(!pos)continue;
+      /*
+       * 障碍矩形必须与**画出来的卡片**同尺寸：卡片的局部矩形是 172×(58+行距)，随画布一起缩放，
+       * 只有被聚焦的那张用 `max(1,1/scale)` 反向缩放保持可读。之前这里既漏乘了 `c.scale`，
+       * 又对所有卡片都套了聚焦因子，算出的障碍比实际卡片小一圈，标注就会压在卡片边上。
+       */
+      const factor=cards.current||id===p.selected||id===h?Math.max(1,1/c.scale):1;
+      const lines=titleLines(names.current.get(id)?.title??'').length-1,halfW=86*factor*c.scale,halfH=(29+lines*7)*factor*c.scale,width=172*factor*c.scale,height=(58+lines*14)*factor*c.scale;
+      /* 留 6 像素余量：只压住卡片一条边（字压在边框上）也算撞上，不能等到整个矩形落进去才判。 */
+      nodeLabelObstacles.push({x:measuredRect.left+c.x+(pos.x+86)*c.scale-halfW-6,y:measuredRect.top+c.y+(pos.y+29)*c.scale-halfH-6,w:width+12,h:height+12});}
+    if(showEdgeLabels&&props.view.showRelations&&edgeLabelsVisible(c.scale))for(const edge of edgeData.current)if(edge.formal&&edge.short){
       const to=ps[edge.output],ins=edge.inputs.map(n=>ps[n]);if(!to||ins.some(v=>!v))continue;
       if(edgeEls.current.get(edge.id)?.root.style.display==='none')continue;
       const mean={x:ins.reduce((s,v)=>s+v.x+86,0)/ins.length,y:ins.reduce((s,v)=>s+v.y+29,0)/ins.length},target={x:to.x+86,y:to.y+29};
-      const mx=(mean.x+target.x)/2,my=(mean.y+target.y)/2,sx=c.x+mx*c.scale,sy=c.y+my*c.scale;
-      const ddx=target.x-mean.x,ddy=target.y-mean.y,len=Math.max(.001,Math.hypot(ddx,ddy)),off=10/c.scale;
+      const span={x:target.x-mean.x,y:target.y-mean.y},len=Math.max(.001,Math.hypot(span.x,span.y));
+      const axis={dx:span.x/len,dy:span.y/len},off=10;
+      /*
+       * 候选落点从**这条边已经画出来的折线**上取：起点是各前提，中段汇合于 ∧，终点是结论。
+       * 之所以不自己重算汇合点，是因为绘制的折线才是屏幕上真实存在的线——从它取点，标注
+       * 一定贴在那根线上（多个前提时尤其明显）。先取各段中点，再取靠画布中心的 1/4 点。
+       *
+       * 折线的 `d` 是画布内坐标，按 `屏幕 = 画布原点 + 相机位移 + 局部×缩放` 换成视口坐标，
+       * 与 `labelPlacements` 的矩形、节点标签障碍物同一套坐标系；写回 DOM 时再减掉画布原点。
+       */
+      const drawn=(edgeEls.current.get(edge.id)?.path.getAttribute('d')??'').match(/[ML](-?[\d.]+),(-?[\d.]+)/g)?.map(pair=>{const [x,y]=pair.slice(1).split(',').map(Number);return {x,y};})??[];
+      /* 折线点顺序是「各前提 → ∧（重复一次）→ 结论终点」，两两相邻即一段。 */
+      const legs:{a:{x:number;y:number};b:{x:number;y:number}}[]=[];
+      for(let i=0;i+1<drawn.length;i++)legs.push({a:drawn[i],b:drawn[i+1]});
+      if(!legs.length)legs.push({a:mean,b:target});
+      const screenOf=(p:{x:number;y:number})=>({x:measuredRect.left+c.x+p.x*c.scale,y:measuredRect.top+c.y+p.y*c.scale});
+      const middle=(a:{x:number;y:number},b:{x:number;y:number})=>({x:(a.x+b.x)/2,y:(a.y+b.y)/2});
+      const onCanvas=(s:{x:number;y:number})=>s.x>measuredRect.left-60&&s.x<measuredRect.right+60&&s.y>measuredRect.top-60&&s.y<measuredRect.bottom+60;
+      const center={x:measuredRect.left+measuredRect.width/2,y:measuredRect.top+measuredRect.height/2};
+      const spots=[
+        ...legs.map(leg=>middle(leg.a,leg.b)).map(screenOf).filter(onCanvas),
+        ...legs.flatMap(leg=>[{a:leg.a,b:middle(leg.a,leg.b)},{a:middle(leg.a,leg.b),b:leg.b}])
+          .map(leg=>middle(leg.a,leg.b)).map(screenOf).filter(onCanvas)
+          .sort((one,two)=>Math.hypot(one.x-center.x,one.y-center.y)-Math.hypot(two.x-center.x,two.y-center.y)),
+      ];
+      if(!spots.length)continue;
+      const points=spots.map(p=>({x:p.x+axis.dy*off,y:p.y-axis.dx*off}));
+      const anchor=points[0];
       /* 可用宽度必须按**屏幕像素**算：乘上相机缩放，缩得越小能放下的标注越少，
        * 于是远景留下整张网络、放大后才逐条读出关系。判定本身在 `motion.edgeLabelFits` 里，可单测；
        * 这里用「各前提中心 → 结论」在屏幕上的长度当可用宽度（汇合点由这两端定出，误差可忽略）。 */
       const screenLength=len*c.scale,need=Math.max(40,[...edge.short].length*10+10);
-      const root=edgeEls.current.get(edge.id)?.root;if(root){attr(root,'data-edge-label-need',String(Math.round(need)));attr(root,'data-edge-label-span',String(Math.round(screenLength)));}
-      edgeLabelWanted.set(edge.id,{x:sx-ddy/len*off,y:sy+ddx/len*off,text:edge.short,need,span:screenLength});
-      labels.push({id:`edge:${edge.id}`,x:sx,y:sy,title:edge.short,priority:'edge',edgeWidth:need,span:screenLength});
+      const root=edgeEls.current.get(edge.id)?.root;
+      if(root){attr(root,'data-edge-label-need',String(Math.round(need)));attr(root,'data-edge-label-span',String(Math.round(screenLength)));}
+      edgeLabelWanted.set(edge.id,{x:anchor.x,y:anchor.y,width:need,need,span:screenLength,text:edge.short,axis});
+      labels.push({id:`edge:${edge.id}`,x:anchor.x,y:anchor.y,title:edge.short,priority:'edge',edgeWidth:need,span:screenLength,edgeAnchor:anchor,edgeAxis:axis,edgePoints:points});
     }
-    const placed=labelPlacements(labels,size.current.width,size.current.height,nodeLabelObstacles);
-    for(const [id,node]of nodes.current){const label=node.querySelector<SVGTextElement>('.mcs-node-label'),n=ps[id],spot=placed.get(id);if(label){style(label,'display',spot?'':'none');if(spot&&n){attr(label,'x',String(round(spot.x-c.x-(n.x+86)*c.scale)));attr(label,'y',String(round(spot.y-c.y-(n.y+29)*c.scale)));transform(label,0,0,1/c.scale);style(label,'fontSize','11px');}}}
+    const placed=labelPlacements(labels,measuredRect.width,measuredRect.height,nodeLabelObstacles,{left:measuredRect.left,top:measuredRect.top,right:measuredRect.right,bottom:measuredRect.bottom});
+    /* 节点标签的 `x/y` 在节点自身的局部坐标系里：视口坐标减掉节点中心即可。 */
+    for(const [id,node]of nodes.current){const label=node.querySelector<SVGTextElement>('.mcs-node-label'),n=ps[id],spot=placed.get(id);if(label){style(label,'display',spot?'':'none');if(spot&&n){attr(label,'x',String(round(spot.x-(measuredRect.left+c.x+(n.x+86)*c.scale))));attr(label,'y',String(round(spot.y-(measuredRect.top+c.y+(n.y+29)*c.scale))));transform(label,0,0,1/c.scale);style(label,'fontSize','11px');}}}
     /* 显示宽度按**中文字符数**估：SVG 拿不到可靠的字形宽度，宁可略宽也不要压住线。
-     * 标签先于边绘制（DOM 顺序），所以底衬直接盖在连线上，文字保持可读。 */
-    for(const [key,wanted]of edgeLabelWanted){const spot=placed.get(`edge:${key}`)??wanted;edgeLabels.current.set(key,{x:spot.x-c.x,y:spot.y-c.y,width:Math.max(18,[...wanted.text].length*10+10),need:wanted.need,span:wanted.span,text:wanted.text});}
-    for(const [id]of edgeEls.current)paintEdgeLabel(id);
+     * 标签先于边绘制（DOM 顺序），所以底衬直接盖在连线上，文字保持可读；
+     * 底衬同时不参与指针命中，否则它会在双击卡片上方的标注时把事件吞掉。
+     * 写回 DOM 的 `transform` 用画布内坐标，所以要减掉画布原点。 */
+    for(const [key,wanted]of edgeLabelWanted){const spot=placed.get(`edge:${key}`)??{x:wanted.x,y:wanted.y};const local={x:spot.x-measuredRect.left,y:spot.y-measuredRect.top};edgeLabels.current.set(key,{x:local.x,y:local.y,width:Math.max(18,[...wanted.text].length*10+10),need:wanted.need,span:wanted.span,text:wanted.text});}
+    paintEdgeLabels();
     const batchData=new Map(batchKinds.map(k=>[k,[] as ActionShape[]]));actionHits.current=[];
     for(const edge of edgeData.current){const dom=edgeEls.current.get(edge.id),to=ps[edge.output],inputs=edge.inputs.map(id=>ps[id]);if(!to||inputs.some(v=>!v))continue;
       const ends=[...inputs,to],minX=Math.min(...ends.map(v=>c.x+(v.x+86)*c.scale)),maxX=Math.max(...ends.map(v=>c.x+(v.x+86)*c.scale)),minY=Math.min(...ends.map(v=>c.y+(v.y+29)*c.scale)),maxY=Math.max(...ends.map(v=>c.y+(v.y+29)*c.scale));
@@ -248,7 +305,30 @@ export const GraphCanvas=forwardRef<GraphApi,Props>(function GraphCanvas(props,r
     return()=>{cancelFrame();engine.current!.stop();actionRenderer.current?.dispose();actionRenderer.current=null;if(wheelTimer.current)clearTimeout(wheelTimer.current);resize.disconnect();theme.disconnect();visibility.disconnect();media.removeEventListener('change',preference);document.removeEventListener('visibilitychange',visibleDocument);el.removeEventListener('wheel',wheel);};
   },[]);
   function moveCamera(to:Camera,remember=true){if(remember)latest.current.onBegin();motionDirty.current=true;if(reduced.current||latest.current.view.display.motion==='off'){camera.current=to;paint();commit();}else{cameraTransition.current={from:{...camera.current},to,start:performance.now(),duration:320};notifyRunning(true);schedule();}}
-  useImperativeHandle(ref,()=>({snapshot,stop,fit(){const state=stop(),ps=Object.values(state.positions);if(!ps.length)return;const el=svg.current!,area=el.parentElement!,box=el.getBoundingClientRect(),toolbar=area.querySelector('.mcs-canvas-toolbar')?.getBoundingClientRect(),top=toolbar?toolbar.bottom-box.top+16:20;const overlays=Array.from(area.querySelectorAll('.mcs-player,.mcs-selection,.mcs-canvas-foot')).map(v=>v.getBoundingClientRect()),bottom=Math.min(box.height-20,...overlays.map(b=>b.top-box.top-16)),hAvail=Math.max(100,bottom-top);const x=Math.min(...ps.map(p=>p.x+86)),y=Math.min(...ps.map(p=>p.y+29)),w=Math.max(...ps.map(p=>p.x+86))-x,h=Math.max(...ps.map(p=>p.y+29))-y,maxHeight=Math.max(58,...latest.current.view.added.map(id=>58+(titleLines(names.current.get(id)?.title??'').length-1)*14));const s=Math.max(.15,Math.min(1.4,(box.width-48-172)/Math.max(1,w),(box.width-48)/Math.max(1,w+172),(hAvail-32-maxHeight)/Math.max(1,h),(hAvail-32)/Math.max(1,h+maxHeight)));moveCamera({x:box.width/2-(x+w/2)*s,y:top+hAvail/2-(y+h/2)*s,scale:s});},focus(id){const p=engine.current!.positions()[id]??latest.current.view.positions[id];if(p){const s=Math.max(.9,camera.current.scale);moveCamera({scale:s,x:size.current.width/2-(p.x+86)*s,y:size.current.height/2-(p.y+29)*s},false);}},seed(next){const existing=engine.current!.positions(),allLinks=links(latest.current.content,next),positions={...next.positions,...existing};let index=0;for(const id of next.added)if(!engine.current!.byId.has(id)){const neighbors=allLinks.flatMap(l=>l.from===id?[l.to]:l.to===id?[l.from]:[]).map(n=>existing[n]).filter(Boolean),angle=index++*2.399;const center=neighbors.length?{x:neighbors.reduce((s,n)=>s+n.x,0)/neighbors.length,y:neighbors.reduce((s,n)=>s+n.y,0)/neighbors.length}:{x:(size.current.width/2-camera.current.x)/camera.current.scale-86,y:(size.current.height/2-camera.current.y)/camera.current.scale-29};positions[id]={x:center.x+Math.cos(angle)*90,y:center.y+Math.sin(angle)*90};}return {...next,positions};}}));
+  function fit(){
+    const state=stop(),ps=Object.values(state.positions);if(!ps.length)return;
+    const el=svg.current!,area=el.parentElement!,box=el.getBoundingClientRect(),toolbar=area.querySelector('.mcs-canvas-toolbar')?.getBoundingClientRect(),top=toolbar?toolbar.bottom-box.top+16:20;
+    const overlays=Array.from(area.querySelectorAll('.mcs-player,.mcs-selection,.mcs-canvas-foot')).map(v=>v.getBoundingClientRect()),bottom=Math.min(box.height-20,...overlays.map(b=>b.top-box.top-16)),hAvail=Math.max(100,bottom-top);
+    const x=Math.min(...ps.map(p=>p.x+86)),y=Math.min(...ps.map(p=>p.y+29)),w=Math.max(...ps.map(p=>p.x+86))-x,h=Math.max(...ps.map(p=>p.y+29))-y;
+    const maxHeight=Math.max(58,...latest.current.view.added.map(id=>58+(titleLines(names.current.get(id)?.title??'').length-1)*14));
+    const s=Math.max(.15,Math.min(1.4,(box.width-48-172)/Math.max(1,w),(box.width-48)/Math.max(1,w+172),(hAvail-32-maxHeight)/Math.max(1,h),(hAvail-32)/Math.max(1,h+maxHeight)));
+    moveCamera({x:box.width/2-(x+w/2)*s,y:top+hAvail/2-(y+h/2)*s,scale:s});
+  }
+  function focus(id:string){
+    const p=engine.current!.positions()[id]??latest.current.view.positions[id];
+    if(p){const s=Math.max(.9,camera.current.scale);moveCamera({scale:s,x:size.current.width/2-(p.x+86)*s,y:size.current.height/2-(p.y+29)*s},false);}
+  }
+  function seed(next:ViewDocument){
+    const existing=engine.current!.positions(),allLinks=links(latest.current.content,next),positions={...next.positions,...existing};
+    let index=0;
+    for(const id of next.added)if(!engine.current!.byId.has(id)){
+      const neighbors=allLinks.flatMap(l=>l.from===id?[l.to]:l.to===id?[l.from]:[]).map(n=>existing[n]).filter(Boolean),angle=index++*2.399;
+      const center=neighbors.length?{x:neighbors.reduce((s,n)=>s+n.x,0)/neighbors.length,y:neighbors.reduce((s,n)=>s+n.y,0)/neighbors.length}:{x:(size.current.width/2-camera.current.x)/camera.current.scale-86,y:(size.current.height/2-camera.current.y)/camera.current.scale-29};
+      positions[id]={x:center.x+Math.cos(angle)*90,y:center.y+Math.sin(angle)*90};
+    }
+    return {...next,positions};
+  }
+  useImperativeHandle(ref,()=>({snapshot,stop,fit,focus,seed,paint}));
 
   function pointerDown(e:React.PointerEvent,id:string|null){if(e.button!==0)return;if(id){latest.current.onSelect(id);if(latest.current.learning)return;}const n=id?engine.current!.positions()[id]:camera.current;if(!n)return;drag.current={id,x:e.clientX,y:e.clientY,px:n.x,py:n.y,moved:false,shift:e.shiftKey};svg.current!.setPointerCapture(e.pointerId);e.stopPropagation();}
   function pointerMove(e:React.PointerEvent){const d=drag.current;if(!d){const b=svg.current!.getBoundingClientRect(),x=e.clientX-b.left,y=e.clientY-b.top,hit=actionHits.current.find(h=>Math.hypot(h.x-x,h.y-y)<12);if(actionTitle.current&&actionTitle.current.textContent!==(hit?.title??'联合行动：所有前提共同输入'))actionTitle.current.textContent=hit?.title??'联合行动：所有前提共同输入';return;}const dx=e.clientX-d.x,dy=e.clientY-d.y;if(!d.moved&&Math.abs(dx)+Math.abs(dy)<3)return;if(!d.moved){latest.current.onBegin();d.moved=true;motionDirty.current=true;notifyRunning(true);if(d.id)engine.current!.beginDrag(d.id);}if(d.id){engine.current!.drag(d.id,{x:d.px+dx/camera.current.scale,y:d.py+dy/camera.current.scale});if(latest.current.view.layout.mode==='free'&&latest.current.view.display.motion==='auto'&&!reduced.current)schedule();}else{cameraTransition.current=null;camera.current={...camera.current,x:d.px+dx,y:d.py+dy};}schedule();}
@@ -257,8 +337,8 @@ export const GraphCanvas=forwardRef<GraphApi,Props>(function GraphCanvas(props,r
   return <><canvas ref={actionCanvas} className="mcs-actions-canvas" aria-hidden="true"/><svg ref={svg} className="mcs-graph" role="application" aria-labelledby={`${uid}-graph-title`} data-motion="idle" onPointerDown={e=>pointerDown(e,null)} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={pointerUp} onKeyDown={e=>{if(e.target===e.currentTarget&&['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','+','-'].includes(e.key)){e.preventDefault();const c=camera.current,delta=e.shiftKey?120:40;moveCamera({...c,x:c.x+(e.key==='ArrowLeft'?delta:e.key==='ArrowRight'?-delta:0),y:c.y+(e.key==='ArrowUp'?delta:e.key==='ArrowDown'?-delta:0),scale:Math.max(.15,Math.min(4,c.scale*(e.key==='+'?1.2:e.key==='-'?1/1.2:1)))});}}} tabIndex={0}>
     <title id={`${uid}-graph-title`}>数学关系网络</title><defs><pattern id={`${uid}-grid`} width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".7" fill="currentColor"/></pattern></defs><rect width="100%" height="100%" fill={`url(#${uid}-grid)`} className="mcs-grid"><title ref={el=>{actionTitle.current=el;}}>联合行动：所有前提共同输入</title></rect>
     <g ref={group}>
-      {edges.filter(edge=>edge.formal).map(edge=>{const id=edge.id;return <g key={id} ref={el=>{if(!el){edgeEls.current.delete(id);return;}const junction=el.querySelector<SVGGElement>('.mcs-junction'),arrow=el.querySelector<SVGPolygonElement>('.mcs-edge-arrow'),path=el.querySelector<SVGPathElement>('path'),label=el.querySelector<SVGGElement>('.mcs-edge-label'),labelRect=el.querySelector<SVGRectElement>('.mcs-edge-label-bg'),labelText=el.querySelector<SVGTextElement>('.mcs-edge-label-text');if(junction&&arrow&&path&&label&&labelRect&&labelText){edgeEls.current.set(id,{root:el,path,junction,arrow,label,labelRect,labelText});paintEdgeLabel(id);}}} className={`mcs-formal-edge ${edge.state}`} role="button" tabIndex={0} aria-labelledby={`${uid}-edge-${id}`} onPointerDown={e=>e.stopPropagation()} onClick={()=>{if(edge.formal)latest.current.onEdit(edge.formal);}} onKeyDown={e=>{if(edge.formal&&(e.key==='Enter'||e.key===' ')){e.preventDefault();latest.current.onEdit(edge.formal);}}}><title id={`${uid}-edge-${id}`}>{edge.title} · {edge.state}{edge.short?` · 线上标注：${edge.short}`:''}</title><path fill="none"/><polygon className="mcs-edge-arrow" fill="currentColor" points="0,0 -7,-3 -7,3"/><g className="mcs-junction"><circle r={8}/><text x={0} y={3} textAnchor="middle">{edge.inputs.length>1?'∧':'·'}</text></g><g className="mcs-edge-label"><rect className="mcs-edge-label-bg" x={0} y={-7} width={0} height={14} rx={3}/><text className="mcs-edge-label-text" textAnchor="middle" dominantBaseline="central">{''}</text></g></g>;})}
-      {props.view.added.filter(id=>visible.has(id)).map(id=>{const node=names.current.get(id);if(!node)return null;const state=props.view.relations.filter(r=>r.output===id).map(r=>relationState(r,props.content,props.reports,props.view));const lines=titleLines(node.title),height=58+(lines.length-1)*14;const status=props.learning?.missing.length&&props.learning.added.includes(id)?'当前步骤前提未确认':checkCaption(state,node.evidenceStatus);return <g key={id} ref={el=>{if(el)nodes.current.set(id,el);else nodes.current.delete(id);}} id={`${uid}-shape-${id}`} className="mcs-card" data-node-id={id} role="button" tabIndex={0} aria-labelledby={`${uid}-node-${id}`} onPointerDown={e=>pointerDown(e,id)} onPointerEnter={()=>hoverNode(id)} onPointerLeave={()=>{if(hover.current===id)hoverNode(null);}} onFocus={()=>hoverNode(id)} onBlur={()=>hoverNode(null)} onDoubleClick={()=>latest.current.onRead(id)} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();latest.current.onSelect(id);latest.current.onRead(id);}if(e.key===' '){e.preventDefault();latest.current.onSelect(id);}if(e.key==='Delete')latest.current.onRemove(id);}}><title id={`${uid}-node-${id}`}>{node.title}</title><circle className="mcs-node-circle" r={6}/>{(expanded||id===props.selected||id===focusedHover)&&<g className="mcs-node-card"><rect x={-86} y={-height/2} width={172} height={height} rx={10}/><text className="mcs-card-title">{lines.map((line,i)=><tspan key={i} x={-74} y={-height/2+21+i*14}>{line}</tspan>)}</text><text className="mcs-node-caption" x={-74} y={height/2-19}>{node.kind} · {status}</text><text className="mcs-node-caption" x={-74} y={height/2-6}>{props.known.includes(id)?'已确认掌握':props.view.locked.includes(id)?'位置固定':'双击阅读'}</text></g>}<text className="mcs-node-label">{node.title}</text></g>;})}
+      {edges.filter(edge=>edge.formal).map(edge=>{const id=edge.id;return <g key={id} ref={el=>{if(!el){edgeEls.current.delete(id);return;}const junction=el.querySelector<SVGGElement>('.mcs-junction'),arrow=el.querySelector<SVGPolygonElement>('.mcs-edge-arrow'),path=el.querySelector<SVGPathElement>('path'),label=el.querySelector<SVGGElement>('.mcs-edge-label'),labelRect=el.querySelector<SVGRectElement>('.mcs-edge-label-bg'),labelText=el.querySelector<SVGTextElement>('.mcs-edge-label-text');if(junction&&arrow&&path&&label&&labelRect&&labelText){edgeEls.current.set(id,{root:el,path,junction,arrow,label,labelRect,labelText});paintEdgeLabel(id);}}} className={`mcs-formal-edge ${edge.state}`} role="button" tabIndex={0} aria-labelledby={`${uid}-edge-${id}`} onPointerDown={e=>e.stopPropagation()} onClick={()=>{if(edge.formal)latest.current.onEdit(edge.formal);}} onKeyDown={e=>{if(edge.formal&&(e.key==='Enter'||e.key===' ')){e.preventDefault();latest.current.onEdit(edge.formal);}}}><title id={`${uid}-edge-${id}`}>{edge.title} · {edge.state}{edge.short?` · 线上标注：${edge.short}`:''}</title><path fill="none"/><polygon className="mcs-edge-arrow" fill="currentColor" points="0,0 -7,-3 -7,3"/><g className="mcs-junction"><circle r={8}/><text x={0} y={3} textAnchor="middle">{edge.inputs.length>1?'∧':'·'}</text></g><g className="mcs-edge-label" pointerEvents="none"><rect className="mcs-edge-label-bg" x={0} y={-7} width={0} height={14} rx={3}/><text className="mcs-edge-label-text" textAnchor="middle" dominantBaseline="central">{''}</text></g></g>;})}
+      {props.view.added.filter(id=>visible.has(id)).map(id=>{const node=names.current.get(id);if(!node)return null;const state=props.view.relations.filter(r=>r.output===id).map(r=>relationState(r,props.content,props.reports,props.view));const lines=titleLines(node.title),height=58+(lines.length-1)*14;const status=props.learning?.missing.length&&props.learning.added.includes(id)?'当前步骤前提未确认':checkCaption(state,node.evidenceStatus);return <g key={id} ref={el=>{if(el)nodes.current.set(id,el);else nodes.current.delete(id);}} id={`${uid}-shape-${id}`} className="mcs-card" data-node-id={id} role="button" tabIndex={0} aria-labelledby={`${uid}-node-${id}`} onPointerDown={e=>pointerDown(e,id)} onPointerEnter={()=>hoverNode(id)} onPointerLeave={()=>{if(hover.current===id)hoverNode(null);}} onFocus={()=>hoverNode(id)} onBlur={()=>hoverNode(null)} onDoubleClick={()=>latest.current.onRead(id)} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();latest.current.onSelect(id);latest.current.onRead(id);}if(e.key===' '){e.preventDefault();latest.current.onSelect(id);}if(e.key==='Delete')latest.current.onRemove(id);}}><title id={`${uid}-node-${id}`}>{node.title}</title><circle className="mcs-node-circle" r={6}/>{(expanded||id===props.selected||id===focusedHover)&&<g className="mcs-node-card"><rect x={-86} y={-height/2} width={172} height={height} rx={10}/><text className="mcs-card-title">{lines.map((line,i)=><tspan key={i} x={-74} y={-height/2+21+i*14}>{line}</tspan>)}</text><text className="mcs-node-caption" x={-74} y={height/2-19}>{node.kind==='Note'?'我的笔记':node.kind} · {status}</text><text className="mcs-node-caption" x={-74} y={height/2-6}>{props.known.includes(id)?'已确认掌握':props.view.locked.includes(id)?'位置固定':node.kind==='Note'?'双击打开笔记':'双击阅读'}</text></g>}<text className="mcs-node-label">{node.title}</text></g>;})}
       <g ref={focusLayer} className="mcs-focus-layer" aria-hidden="true" pointerEvents="none"/>
     </g>
   </svg></>;

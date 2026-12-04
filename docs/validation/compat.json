@@ -1,6 +1,6 @@
 {
   "schema": "mcs-host-compat/1",
-  "version": "0.3.0",
+  "version": "0.3.3",
   "minAppVersion": "1.7.2",
   "checkedAgainst": "node_modules/obsidian/obsidian.d.ts（obsidian@1.14.4）",
   "evidence": "STATIC",
@@ -30,6 +30,12 @@
       "name": "FuzzySuggestModal",
       "since": "0.9.20",
       "declaration": "export abstract class FuzzySuggestModal<T> extends SuggestModal<FuzzyMatch<T>> {",
+      "tooNew": false
+    },
+    {
+      "name": "ItemView",
+      "since": "0.9.7",
+      "declaration": "export abstract class ItemView extends View {",
       "tooNew": false
     },
     {
@@ -76,7 +82,7 @@
     }
   ],
   "importedTooNew": [],
-  "memberCandidatesNewerThanMin": 21,
+  "memberCandidatesNewerThanMin": 22,
   "memberHits": [
     {
       "name": "entries",
@@ -110,12 +116,14 @@
       "declaration": "filter?: (prop: BasesPropertyId) => boolean;",
       "files": [
         "App.tsx",
+        "ContentLibraryView.ts",
         "core.mjs",
         "graph.ts",
         "GraphCanvas.tsx",
         "main.tsx",
         "migration.mjs",
         "motion.ts",
+        "notes.ts",
         "witness.mjs",
         "WitnessEditor.tsx"
       ],
@@ -133,6 +141,7 @@
         "GraphCanvas.tsx",
         "main.tsx",
         "motion.ts",
+        "notes.ts",
         "witness.mjs"
       ],
       "review": "同名不同物：命中的是 BasesViewConfig 的成员（1.10.0 起），插件用的是自家字段"
@@ -150,6 +159,7 @@
         "GraphCanvas.tsx",
         "main.tsx",
         "migration.mjs",
+        "notes.ts",
         "witness.mjs",
         "WitnessEditor.tsx",
         "worker.mjs"
@@ -174,6 +184,7 @@
       "files": [
         "ActionRenderer.ts",
         "App.tsx",
+        "ContentLibraryView.ts",
         "core.mjs",
         "formal.mjs",
         "graph.ts",
@@ -181,6 +192,7 @@
         "main.tsx",
         "migration.mjs",
         "motion.ts",
+        "notes.ts",
         "witness.mjs",
         "WitnessEditor.tsx"
       ],
@@ -217,6 +229,16 @@
       "review": "同名不同物：命中的是 BasesSliderOption 的成员（1.10.0 起），插件用的是自家字段"
     },
     {
+      "name": "order",
+      "since": "1.10.0",
+      "declaredOn": "BasesConfigFileView",
+      "declaration": "order?: string[];",
+      "files": [
+        "App.tsx"
+      ],
+      "review": "同名不同物，需人工确认"
+    },
+    {
       "name": "set",
       "since": "1.10.0",
       "declaredOn": "BasesViewConfig",
@@ -224,6 +246,7 @@
       "files": [
         "ActionRenderer.ts",
         "App.tsx",
+        "core.mjs",
         "graph.ts",
         "GraphCanvas.tsx",
         "main.tsx",
@@ -271,6 +294,7 @@
       "declaredOn": "SettingGroup",
       "declaration": "addClass(...classes: string[]): this;",
       "files": [
+        "ContentLibraryView.ts",
         "main.tsx"
       ],
       "review": "调用的是 HTMLElement 增强成员（obsidian.d.ts 中该处无 @since），不是 SettingGroup.addClass"
@@ -292,6 +316,7 @@
       "declaredOn": "SettingDefinitionAction",
       "declaration": "render?: never;",
       "files": [
+        "ContentLibraryView.ts",
         "main.tsx"
       ],
       "review": "同名不同物：命中的是 SettingDefinitionAction 的成员（1.13.0 起），插件用的是自家字段"
@@ -313,11 +338,14 @@
       "declaration": "title: string;",
       "files": [
         "App.tsx",
+        "ContentLibraryView.ts",
         "core.mjs",
         "graph.ts",
         "GraphCanvas.tsx",
         "main.tsx",
-        "motion.ts"
+        "motion.ts",
+        "notes.ts",
+        "types.ts"
       ],
       "review": "同名不同物：命中的是 SettingPage 的成员（1.13.0 起），插件用的是自家字段"
     },
@@ -360,5 +388,5 @@
       "review": "同名不同物：命中的是 SettingDefinitionPage 的成员（1.13.1 起），插件用的是自家字段"
     }
   ],
-  "checkedAt": "2026-10-15T01:15:05.250Z"
+  "checkedAt": "2026-11-21T11:47:58.816Z"
 }

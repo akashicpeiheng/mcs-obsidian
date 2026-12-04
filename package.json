@@ -1,11 +1,12 @@
 {
   "name": "mcs-obsidian",
-  "version": "0.3.1",
+  "version": "0.3.3",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "check": "tsc --noEmit --singleThreaded",
+    "sync:content": "node scripts/build.mjs --content",
+    "check": "tsc --noEmit --singleThreaded && node scripts/dist-check.mjs",
     "test": "node --test tests/*.test.mjs",
     "test:browser": "node scripts/browser-check.mjs",
     "test:theme": "node scripts/theme-check.mjs",

@@ -2,7 +2,7 @@
   "schema": "mcs-bundle/2",
   "content": {
     "schema": "mcs-content/1",
-    "version": "d5687147c650cfef87741ac04f9f1be68767e129b10f4b43a533cff561c69b96",
+    "version": "35134f043d141aa6df18910d5860d93680114d92fd5d76791bdddb687d8cd11b",
     "title": "简明高等代数 · MCS 学习地图",
     "nodes": [
       {
@@ -3638,11 +3638,11 @@
       },
       {
         "path": "mcs-web/web/src/network.ts",
-        "sha256": "2983d30ce4c83da0aa1325bb99634cd4fe709ae0c61bf59ffa9daefb13e03d04"
+        "sha256": "522deecb87f0fac58ee79fcef45dc357831a5afec3095743e24c681d6db70612"
       },
       {
         "path": "mcs-web/web/src/network-order.ts",
-        "sha256": "2c624d8d894c7f24bb899c70305812703eb8d9494f1ac7f32901fd5a0164caf8"
+        "sha256": "840406694bb0244a5bd70acf91c4a7ceb5dab57688ce9f6e2e2399730a573f99"
       },
       {
         "path": "mcs-web/web/src/node-placement.ts",
@@ -3674,7 +3674,7 @@
     "id": "mcs-example:book-map",
     "name": "简明高等代数 · 全书节点地图",
     "revision": 0,
-    "contentVersion": "d5687147c650cfef87741ac04f9f1be68767e129b10f4b43a533cff561c69b96",
+    "contentVersion": "35134f043d141aa6df18910d5860d93680114d92fd5d76791bdddb687d8cd11b",
     "added": [
       "jiang:field-axioms",
       "jiang:elementary-row-operations",
@@ -4164,6 +4164,7 @@
     "showRelations": true,
     "showActions": true,
     "showEdgeLabels": true,
+    "localNodes": [],
     "route": null,
     "display": {
       "nodeMode": "adaptive",

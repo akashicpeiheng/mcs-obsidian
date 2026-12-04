@@ -73,7 +73,26 @@ export function adaptiveCards(previous:boolean,scale:number){return previous?sca
 
 /** 屏幕上的矩形占位（节点卡片或已放好的标签）。 */
 export interface LabelObstacle {x:number;y:number;w:number;h:number}
-export interface LabelItem {id:string;x:number;y:number;title:string;priority:'high'|'normal'|'edge';/** 边标签的要求宽度（屏幕像素）。 */edgeWidth?:number;/** 边标签的可放宽度（屏幕像素，通常是连线在屏幕上的长度）。 */span?:number}
+export interface LabelItem {
+  id:string;x:number;y:number;title:string;priority:'high'|'normal'|'edge';
+  /** 边标签的要求宽度（屏幕像素）。 */
+  edgeWidth?:number;
+  /** 边标签的可放宽度（屏幕像素，通常是连线在屏幕上的长度）。 */
+  span?:number;
+  /** 边标签的首选落点（连线上，屏幕坐标）；缺省用 `x`、`y`。 */
+  edgeAnchor?:{x:number;y:number};
+  /**
+   * 连线的屏幕方向（单位向量）：只用来把标注沿法向挪开一点，底衬不压住线条本身，
+   * 字仍然贴着线。
+   */
+  edgeAxis?:{dx:number;dy:number};
+  /**
+   * 沿连线的候选落点（屏幕坐标，按优先级排列）。给了它就在这些点上依次试，
+   * 首选点被卡片挡住时沿线换位置——放大后连线中段移出画布的情形就靠它退到
+   * 连线上仍在视野里的那一段。换算由调用方做，它才知道连线的两个端点。
+   */
+  edgePoints?:{x:number;y:number}[];
+}
 
 /**
  * 线上标注在当前缩放下放不放得下——按**缩放档**判定。
@@ -113,17 +132,44 @@ export function edgeLabelFits(edgeWidth:number|undefined,screenLength:number|und
  * 边标签与节点标签的取舍不同：节点标签消失会让节点变成无名圆点，所以它宁可重叠；
  * 而边标签叠在一起只会是一片糊字，所以它在「与已放标签或节点卡片相撞」或
  * 「连线在屏幕上容不下这行字」时如实不显示，而不是把字堆上去。
+ *
+ * 边标签的候选位置按「先贴线、再让位」排：首选落点，随后是同一根连线上的备选落点
+ * （调用方通过 `edgePoints` 给出，它才知道连线的两个端点），每个位置都在垂直方向试两侧。
+ * 于是卡片态（节点已展开成矩形）或放大后连线中段移出画布时，标注会沿线滑到还看得见的
+ * 空档，而不是整条消失；仍会压住卡片、压住别的标签或线上放不下的位置，如实不显示。
+ *
+ * `bounds` 是允许摆放的视口矩形（`left/top/right/bottom`）。缺省按 `0,0,width,height`
+ * 理解；画布不贴着视口左上角时（工作台左侧还有工作面板）必须显式给出，否则钳位会把
+ * 落在画布左上附近的标签推到视口边缘。
  */
-export function labelPlacements(items:LabelItem[],width:number,height:number,obstacles:LabelObstacle[]=[]){
+export function labelPlacements(items:LabelItem[],width:number,height:number,obstacles:LabelObstacle[]=[],bounds?:{left:number;top:number;right:number;bottom:number}){
+  const minX=bounds?bounds.left+4:4,maxX=(bounds?bounds.right:width)-4,minY=bounds?bounds.top+18:18,maxY=(bounds?bounds.bottom:height)-4;
   const rank={high:0,normal:1,edge:2},occupied:LabelObstacle[]=[...obstacles],result=new Map<string,{x:number;y:number}>();
   const hits=(box:LabelObstacle)=>occupied.some(b=>box.x<b.x+b.w&&box.x+box.w>b.x&&box.y<b.y+b.h&&box.y+box.h>b.y);
   for(const n of [...items].sort((a,b)=>rank[a.priority]-rank[b.priority]||a.id.localeCompare(b.id))){
     const w=Math.min(230,Math.max(40,n.title.length*11)),h=20,edge=n.priority==='edge',need=Math.max(w,n.edgeWidth??0);
     if(edge&&!edgeLabelFits(need,n.span))continue;
+    /* 边标签先贴线、再让位：首选落点被占住时沿连线前后滑动，而不是整条不显示。 */
+    if(edge){
+      const axis=n.edgeAxis,offsets=axis?[-10,10]:[0];
+      /* 调用方给了沿线的候选点就用它；没给就自带「沿连线前后各挪 20 像素」的让位。 */
+      const anchor=n.edgeAnchor??{x:n.x,y:n.y};
+      const points=n.edgePoints?.length?n.edgePoints:(axis?[-20,20,0]:[0]).map(slide=>({x:anchor.x+(axis?axis.dx*slide:0),y:anchor.y+(axis?axis.dy*slide:0)}));
+      let placed=false;
+      for(const point of points){
+        for(const across of offsets){
+          const x=Math.max(minX,Math.min(maxX-w,point.x+(axis?axis.dy*across:0))),y=Math.max(minY,Math.min(maxY,point.y-(axis?axis.dx*across:0)));
+          const box={x,y:y-h,w,h};
+          if(hits(box))continue;
+          result.set(n.id,{x,y});occupied.push(box);placed=true;break;
+        }
+        if(placed)break;
+      }
+      continue;
+    }
     for(const [dx,dy]of [[12,-8],[12,20],[-w-12,-8],[-w/2,-23],[-w/2,32]]){
-      const x=Math.max(4,Math.min(width-w-4,n.x+dx)),y=Math.max(18,Math.min(height-4,n.y+dy)),box={x,y:y-h,w,h};
-      if(!edge&&n.priority==='normal'&&hits(box))continue;
-      if(edge&&hits(box))continue;
+      const x=Math.max(minX,Math.min(maxX-w,n.x+dx)),y=Math.max(minY,Math.min(maxY,n.y+dy)),box={x,y:y-h,w,h};
+      if(n.priority==='normal'&&hits(box))continue;
       result.set(n.id,{x,y});occupied.push(box);break;
     }
   }return result;

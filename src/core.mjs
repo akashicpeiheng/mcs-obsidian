@@ -36,20 +36,48 @@ export function verifyContentIdentity(content) {
 export function createView(content, name = '我的数学网络') {
   return { schema: VIEW_SCHEMA, id: crypto.randomUUID(), name, revision: 0, contentVersion: content.version,
     added: [], positions: {}, locked: [], layout: { mode: 'free', anchor: null }, camera: { x: 45, y: 70, scale: 1 },
-    relations: [], formalSources: {}, bindings: {}, showRelations: true, showActions: true, showEdgeLabels: true, route: null,
+    relations: [], formalSources: {}, bindings: {}, showRelations: true, showActions: true, showEdgeLabels: true, localNodes: [], route: null,
     display: { nodeMode:'adaptive', motion:'auto' } };
+}
+
+/** 本地笔记节点允许的字段；多一个字段整份视图就打不开，所以逐项校验。 */
+const LOCAL_NODE_FIELDS = new Set(['id','title','notePath','version','summary','addedAt']);
+
+/**
+ * 校验用户自己的笔记节点（E 层）。
+ *
+ * 这些节点随视图保存，不回写公共本体；ID 以 `note:` 开头，版本必须是 `note:<正文哈希>`。
+ * 同一条笔记只能作为一条节点存在，否则「哪个版本在参与关系」会说不清。
+ */
+export function validateLocalNodes(localNodes, content) {
+  if (!Array.isArray(localNodes)) fail('本地笔记节点必须是列表');
+  for (const n of localNodes) {
+    if (!object(n)) fail('本地笔记节点无效');
+    if (Object.keys(n).some(k => !LOCAL_NODE_FIELDS.has(k))) fail('本地笔记节点含协议未定义字段');
+    if (typeof n.id !== 'string' || !/^note:[a-z0-9-]{8,64}$/.test(n.id)) fail('本地笔记节点 ID 无效；应以 note: 开头');
+    if (content.nodes.some(node => node.id === n.id)) fail('本地笔记节点与公共节点 ID 冲突');
+    if (typeof n.title !== 'string' || !n.title.trim() || n.title.trim() !== n.title || /[\r\n]/.test(n.title) || [...n.title].length > 120) fail('本地笔记节点标题无效');
+    if (typeof n.notePath !== 'string' || !n.notePath.endsWith('.md') || n.notePath.startsWith('/') || n.notePath.includes('..') || /^[a-z]:/i.test(n.notePath)) fail('本地笔记节点必须指向库内相对的 .md 路径');
+    if (typeof n.version !== 'string' || !/^note:[a-f0-9]{8,64}$/.test(n.version)) fail('本地笔记节点版本无效；应记录笔记正文的内容哈希');
+    if (typeof n.summary !== 'string' || [...n.summary].length > 400) fail('本地笔记节点摘要无效');
+    if (typeof n.addedAt !== 'string' || [...n.addedAt].length > 40) fail('本地笔记节点缺少加入时间');
+  }
+  if (unique(localNodes.map(n => n.id)).length !== localNodes.length) fail('本地笔记节点 ID 重复');
+  if (unique(localNodes.map(n => n.notePath)).length !== localNodes.length) fail('同一条笔记不能重复加入网络');
+  return localNodes;
 }
 
 export function validateView(raw, content) {
   if (object(raw) && raw.schema === 'mcs-view/1') raw = {...raw,schema:VIEW_SCHEMA,display:{nodeMode:'adaptive',motion:'auto'}};
   if (!object(raw) || raw.schema !== VIEW_SCHEMA) fail('不支持的视图格式');
-  raw={...raw,formalSources:raw.formalSources??{}};
-  const fields=new Set(['schema','id','name','revision','contentVersion','added','positions','locked','layout','camera','relations','formalSources','bindings','showRelations','showActions','showEdgeLabels','route','display']);
+  raw={...raw,formalSources:raw.formalSources??{},localNodes:raw.localNodes??[]};
+  const fields=new Set(['schema','id','name','revision','contentVersion','added','positions','locked','layout','camera','relations','formalSources','bindings','showRelations','showActions','showEdgeLabels','localNodes','route','display']);
   if(Object.keys(raw).some(k=>!fields.has(k)))fail('视图含协议未定义字段；个人状态与证明报告须单独保存');
   if (typeof raw.id !== 'string' || !raw.id || typeof raw.name !== 'string' || !raw.name.trim()) fail('视图缺少 ID 或名称');
   if (!Number.isInteger(raw.revision) || raw.revision < 0) fail('视图修订号无效');
   if (raw.contentVersion !== content.version) fail('内容版本不匹配，请导入携带该版本内容的便携包');
-  const ids = new Set(content.nodes.map(n => n.id));
+  const localNodes = validateLocalNodes(raw.localNodes, content);
+  const ids = new Set([...content.nodes.map(n => n.id), ...localNodes.map(n => n.id)]);
   if (!Array.isArray(raw.added) || raw.added.some(id => !ids.has(id)) || unique(raw.added).length !== raw.added.length) fail('视图含未知或重复节点');
   if (!object(raw.positions) || Object.entries(raw.positions).some(([id,p]) => !ids.has(id) || !object(p) || !Number.isFinite(p.x) || !Number.isFinite(p.y) || Math.abs(p.x) > 1e7 || Math.abs(p.y) > 1e7)) fail('节点坐标无效');
   if (!Array.isArray(raw.locked) || raw.locked.some(id => !raw.added.includes(id))) fail('锁定节点不在视图中');
@@ -57,9 +85,9 @@ export function validateView(raw, content) {
   const c = raw.camera;
   if (!object(c) || ![c.x,c.y,c.scale].every(Number.isFinite) || c.scale < .15 || c.scale > 4) fail('相机参数无效');
   if (!Array.isArray(raw.relations)) fail('关系列表无效');
-  raw.relations.forEach(r => validateRelation(r, content));
+  raw.relations.forEach(r => validateRelation(r, content, localNodes));
   if (unique(raw.relations.map(r => r.id)).length !== raw.relations.length) fail('关系 ID 重复');
-  validateFormalSources(raw.formalSources,content);
+  validateFormalSources(raw.formalSources, content, localNodes);
   if (!object(raw.bindings) || Object.entries(raw.bindings).some(([id,path]) => !ids.has(id) || typeof path !== 'string' || path.startsWith('/') || path.includes('..') || /^[a-z]:/i.test(path))) fail('笔记绑定必须是库内相对路径');
   if (typeof raw.showActions !== 'boolean' || typeof raw.showRelations !== 'boolean') fail('关系显示设置无效');
   /* 0.3.1 新增：旧视图没有这个字段，读入时按“开”补默认值（连线上的简短表达默认显示）。 */
@@ -70,8 +98,8 @@ export function validateView(raw, content) {
   return clone(raw);
 }
 
-export function validateRelation(r, content) {
-  const nodes = new Map(content.nodes.map(n => [n.id,n]));
+export function validateRelation(r, content, localNodes = []) {
+  const nodes = new Map([...content.nodes, ...localNodes].map(n => [n.id,n]));
   if (!object(r) || typeof r.id !== 'string' || !r.id || !RELATION_KINDS.includes(r.kind)) fail('关系类型或 ID 无效');
   if (!Array.isArray(r.inputs) || !r.inputs.length || r.inputs.some(id => !nodes.has(id)) || unique(r.inputs).length !== r.inputs.length || !nodes.has(r.output)) fail('关系输入输出无效');
   if (typeof r.explanation !== 'string' || !r.explanation.trim()) fail('请写出关系的自然解释与适用范围');
@@ -100,14 +128,15 @@ export function validateRelation(r, content) {
 }
 
 // A report is trusted only through the host's local replay registry; imported JSON is not proof.
-export function validateFormalSources(sources,content){
-  const nodes=new Set(content.nodes.map(n=>n.id));
+export function validateFormalSources(sources,content,localNodes=[]){
+  const nodes=new Set([...content.nodes,...localNodes].map(n=>n.id));
   if(!object(sources)||Object.entries(sources).some(([id,s])=>!nodes.has(id)||!object(s)||typeof s.version!=='string'||!object(s.declarations)||Object.values(s.declarations).some(t=>typeof t!=='string')||!Array.isArray(s.definitions)||s.definitions.some(d=>!object(d)||!['name','type','source'].every(k=>typeof d[k]==='string'&&d[k].trim()))))fail('定义来源须绑定已知节点与版本，填写符号类型和定义体');
 }
 
 export function relationState(r, content, verified = new Map(), context = {}) {
-  const nodes = new Map(content.nodes.map(n => [n.id,n]));
-  if ([...r.inputs,r.output].some(id => nodes.get(id)?.version !== r.nodeVersions[id])) return 'stale';
+  const versions = new Map(content.nodes.map(n => [n.id,n.version]));
+  for (const node of context.localNodes ?? []) versions.set(node.id, node.version);
+  if ([...r.inputs,r.output].some(id => versions.get(id) !== r.nodeVersions[id])) return 'stale';
   const report = verified.get(r.id);
   if (report && report.input !== relationInput(r,context)) return 'stale';
   if (report?.status === 'passed') return r.sourceReviewed ? 'verified' : 'alignment-pending';
@@ -128,10 +157,11 @@ export function contentIndex(content) {
 }
 
 /** @param {any} content @param {string} goal @param {string[]} known @param {string[] | null} actionIds */
-export function planLearning(content, goal, known = [], actionIds = null) {
+export function planLearning(content, goal, known = [], actionIds = null, context = {}) {
   const chosen = actionIds ? { ...content, actions: content.actions.filter(a => actionIds.includes(a.id)) } : content;
   const background = unique(known).map(id => ({ entryId:id, node:id, provides:['statement','definition','method','construction'], kind:'confirmed' }));
-  const result = makePlanner(contentIndex(chosen)).plan({ goalId:goal, background, horizon:20, maxCandidates:3500, useUnknownEntries:true });
+  const result = makePlanner(contentIndex(chosen)).plan({ goalId:goal, background, horizon:20, maxCandidates:3500, useUnknownEntries:true,
+    extensions:context.extensions ?? [], budget:context.budget, strategy:context.strategy });
   return { ...result, routes: result.routes.map(route => ({ ...route, initial: unique([...route.entry,...route.usedBackground]), contentVersion:content.version })) };
 }
 
