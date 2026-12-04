@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -86,6 +87,10 @@ def export(out, website_commit):
             continue
         safe_copy(source, out / 'upstream' / relative)
         copied[relative.as_posix()] = sha(source.read_bytes())
+        if source.suffix == '.mjs':
+            declaration = source.with_suffix('.d.mts')
+            if declaration.is_file():
+                pending.add(declaration)
         if source.suffix in CODE:
             for match in IMPORTS.finditer(source.read_text(encoding='utf-8')):
                 if match[2].startswith('.'):
@@ -101,9 +106,21 @@ def export(out, website_commit):
             text = text.replace('../../mcs-foundations/', '../upstream/mcs-foundations/')
             text = text.replace('`../../${path}`', '`../upstream/${path}`')
             file.write_text(text, encoding='utf-8', newline='')
+    for folder in ('objects', 'nodes', 'relations'):
+        for source in sorted((WORKSPACE / 'mcs-content' / folder).rglob('*.md')):
+            relative = source.relative_to(WORKSPACE)
+            safe_copy(source, out / 'upstream' / relative)
+            copied[relative.as_posix()] = sha(source.read_bytes())
     package = json.loads((out / 'package.json').read_text(encoding='utf-8'))
-    package['devDependencies']['playwright-core'] = '1.63.0'
+    website_lock = json.loads((WORKSPACE / 'mcs-web/package-lock.json').read_text(encoding='utf-8'))
+    for name in ('playwright-core', 'mdast-util-from-markdown', 'micromark-extension-math', 'mdast-util-math'):
+        package['devDependencies'][name] = website_lock['packages']['node_modules/' + name]['version']
     (out / 'package.json').write_text(json.dumps(package, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    npm = shutil.which('npm.cmd') or shutil.which('npm')
+    if npm is None:
+        raise RuntimeError('npm is required to generate the standalone lockfile')
+    subprocess.run([npm, 'install', '--package-lock-only', '--prefer-offline', '--ignore-scripts',
+                    '--no-audit', '--no-fund'], cwd=out, check=True)
     provenance = {'schema': 'mcs-plugin-upstream/1', 'repository': 'https://github.com/akashicpeiheng/math-cognitive-space',
                   'relatedWebsiteCommit': website_commit,
                   'origin': 'MCS maintainer workspace; per-file hashes identify this snapshot, including two theory chapters outside the website export.',
